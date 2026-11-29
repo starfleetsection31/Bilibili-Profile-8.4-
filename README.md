@@ -22,7 +22,7 @@
 
 1. 在 Microsoft Edge 中安装并启用 **Tampermonkey** 扩展。
 2. 点击以下链接打开脚本原始文件，篡改猴会自动弹出安装确认页，点击“安装”即可：
-   * [点击安装脚本](https://raw.githubusercontent.com/starfleetsection31/Bilibili-Profile-8.4-/main/bilibili-dv84-edge-fix.user.js)
+   * [点击安装脚本](https://github.com/starfleetsection31/Bilibili-Profile-8.4-/blob/master/bilibili-dv84-edge-fix.user.js)
 
 ## 排查与清理
 
