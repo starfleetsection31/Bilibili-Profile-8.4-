@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Bilibili 杜比视界 & 全景声极简增强 (v3.0.1)
+// @name         Bilibili 杜比视界 & 全景声极简增强 (v3.0.2)
 // @namespace    local.bili.dolby.lite
-// @version      3.0.1
-// @description  免 Safari UA 解锁杜比全景声；WebGL 防崩溃与禁 changeType；按需轻量快进恢复；1KB 预检还原 Profile 8.4（含 120fps）
+// @version      3.0.2
+// @description  免 Safari UA 解锁杜比全景声；WebGL 防崩溃；按需轻量快进恢复；1KB 预检还原 Profile 8.4（含 120fps）
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/festival/*
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const log = (...a) => console.info('[Bili-Dolby v3.0.1]', ...a);
+  const log = (...a) => console.info('[Bili-Dolby v3.0.2]', ...a);
   const PLAYURL_RE = /\/(x\/player\/(wbi\/)?playurl|pgc\/player\/web(\/v2)?\/playurl|ogv\/player\/.*playurl|pugv\/player\/web\/playurl)/i;
 
   // 1. 免 Safari UA 解锁杜比全景声：仅当调用栈命中 isEC3DolbyATMOSTypeSupported / getEdgeInfo 时补 Edge/18.18362，其余页面与播放器保持原版 Edge UA
@@ -42,9 +42,7 @@
     }
   } catch {}
 
-  // 2. 禁用 changeType 切流 + WebGL <video> 纹理占位防崩溃 + 绕过 BufferController.tr() 对 Profile 8/9 的降级探测
-  try { localStorage.setItem('bilibili_player_change_type_disabled', '1'); } catch {}
-
+  // 2. WebGL <video> 纹理占位防崩溃 + 绕过 BufferController.tr() 对 Profile 8/9 的降级探测
   (function installWebGLGuard() {
     const dummy = new Uint8Array([0, 0, 0, 255]);
     const inited = new WeakSet();
