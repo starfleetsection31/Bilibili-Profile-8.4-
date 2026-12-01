@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Bilibili 杜比视界 Profile 8.4 动态元数据修复 (Edge MediaFoundation)
-// @namespace    local.bili.dv84.fix
-// @version      2.0.0
-// @description  绕过 B 站前端对 Edge 的 Profile 8/9 强行降级，并预检 126 流 MP4 init 头中的 dvvC 盒自动还原 dvh1.08.XX 触发完整杜比视界元数据
+// @name         Bilibili 杜比视界 & 全景声极简增强 (v3.0.1)
+// @namespace    local.bili.dolby.lite
+// @version      3.0.1
+// @description  免 Safari UA 解锁杜比全景声；WebGL 防崩溃与禁 changeType；按需轻量快进恢复；1KB 预检还原 Profile 8.4（含 120fps）
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/festival/*
@@ -14,528 +14,332 @@
 (function () {
   'use strict';
 
-  const LOG = '[Bili-DV84 v2]';
-  const CACHE_KEY = 'bili_dv84_probe_cache_v2';
-  const MAX_CACHE_ENTRIES = 200;
-  const TTL_DOVI_MS = 7 * 24 * 3600 * 1000;
-  const TTL_NONE_MS = 24 * 3600 * 1000;
-  const PROBE_TIMEOUT_MS = 3500;
+  const log = (...a) => console.info('[Bili-Dolby v3.0.1]', ...a);
+  const PLAYURL_RE = /\/(x\/player\/(wbi\/)?playurl|pgc\/player\/web(\/v2)?\/playurl|ogv\/player\/.*playurl|pugv\/player\/web\/playurl)/i;
 
-  const debugLog = [];
-  window.__BILI_DV84_DEBUG__ = { version: '2.0.0', logs: debugLog };
-  function logInfo(...args) {
-    const line = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
-    debugLog.push(line);
-    console.info(LOG, ...args);
-  }
-  function logWarn(...args) {
-    const line = 'WARN: ' + args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
-    debugLog.push(line);
-    console.warn(LOG, ...args);
-  }
-
-  // 1. 禁用 B 站 SourceBuffer.changeType 无缝切流，避免 Edge 158 在 hvc1/av01 <-> dvh1 切换时抛 NotSupportedError
+  // 1. 免 Safari UA 解锁杜比全景声：仅当调用栈命中 isEC3DolbyATMOSTypeSupported / getEdgeInfo 时补 Edge/18.18362，其余页面与播放器保持原版 Edge UA
   try {
-    localStorage.setItem('bilibili_player_change_type_disabled', '1');
+    const origUa = navigator.userAgent || '';
+    if (/\bEdg\//.test(origUa) && !/\bEdge\//i.test(origUa)) {
+      const patchedUa = origUa.replace(/\bEdg\//, 'Edge/18.18362 Edg/');
+      const UA_ALLOW_RE = /\b(?:isEC3DolbyATMOSTypeSupported|getEdgeInfo)\b/;
+      const desc = {
+        configurable: true,
+        get: () => {
+          try {
+            const stack = new Error().stack || '';
+            if (UA_ALLOW_RE.test(stack)) return patchedUa;
+          } catch {}
+          return origUa;
+        }
+      };
+      try {
+        Object.defineProperty(Navigator.prototype, 'userAgent', desc);
+      } catch {
+        Object.defineProperty(navigator, 'userAgent', desc);
+      }
+      log('已启用按需 Edge/18 定向识别以解锁杜比全景声（不影响视频页新版 UI）');
+    }
   } catch {}
 
-  const origFetch = window.fetch.bind(window);
-  const origIsTypeSupported = window.MediaSource && window.MediaSource.isTypeSupported
-    ? window.MediaSource.isTypeSupported.bind(window.MediaSource)
-    : null;
-  const origAddSourceBuffer = window.MediaSource && window.MediaSource.prototype
-    ? window.MediaSource.prototype.addSourceBuffer
-    : null;
+  // 2. 禁用 changeType 切流 + WebGL <video> 纹理占位防崩溃 + 绕过 BufferController.tr() 对 Profile 8/9 的降级探测
+  try { localStorage.setItem('bilibili_player_change_type_disabled', '1'); } catch {}
 
-  // 2. 精准绕过 B 站 BufferController.tr() 把 dvh1.08.xx 替换为 hev1.2.4.L120.90 的降级逻辑
+  (function installWebGLGuard() {
+    const dummy = new Uint8Array([0, 0, 0, 255]);
+    const inited = new WeakSet();
+    const isVideoArg = (args) => typeof HTMLVideoElement !== 'undefined' && args.some(a => a instanceof HTMLVideoElement);
+    for (const proto of [window.WebGLRenderingContext?.prototype, window.WebGL2RenderingContext?.prototype]) {
+      if (!proto) continue;
+      for (const fn of ['texImage2D', 'texSubImage2D', 'texImage3D', 'texSubImage3D']) {
+        const orig = proto[fn];
+        if (typeof orig !== 'function') continue;
+        proto[fn] = function (...args) {
+          if (!isVideoArg(args)) return orig.apply(this, args);
+          if (fn === 'texImage2D' && args[0] === 0x0DE1) {
+            let tex = null;
+            try { tex = this.getParameter(0x8069); } catch {}
+            if (tex && inited.has(tex)) return;
+            try {
+              const data = (args.length === 6 ? args[4] : args[7]) === 0x1401 ? dummy : null;
+              const fmt = args.length === 6 ? args[3] : args[6];
+              const type = args.length === 6 ? args[4] : args[7];
+              orig.call(this, args[0], args[1], args[2], 1, 1, 0, fmt, type, data);
+              if (tex) inited.add(tex);
+            } catch {}
+          }
+        };
+      }
+    }
+  })();
+
+  const origIsTypeSupported = window.MediaSource?.isTypeSupported?.bind(window.MediaSource);
   if (origIsTypeSupported) {
     window.MediaSource.isTypeSupported = function (type) {
-      if (
-        typeof type === 'string' &&
-        /codecs="hev1\.2\.4\.L120\.90"/i.test(type) &&
-        !/width=/i.test(type)
-      ) {
-        logInfo('已拦截 tr() 降级探测，保留原始 Dolby Vision codec');
+      if (typeof type === 'string' && /codecs="hev1\.2\.4\.L120\.90"/i.test(type) && !/width=/i.test(type)) {
         return false;
       }
       return origIsTypeSupported(type);
     };
   }
 
-  // 监控最终传给 Edge 底层引擎的 Video SourceBuffer MIME
-  if (origAddSourceBuffer) {
-    window.MediaSource.prototype.addSourceBuffer = function (type) {
-      if (typeof type === 'string' && type.startsWith('video/')) {
-        logInfo('MediaSource.addSourceBuffer →', type);
-      }
-      return origAddSourceBuffer.call(this, type);
-    };
-  }
-
-  // 3. 跨标签页 localStorage 缓存
-  function loadCache() {
-    try {
-      const raw = localStorage.getItem(CACHE_KEY);
-      if (!raw) return {};
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-  function saveCache(cache) {
-    try {
-      const keys = Object.keys(cache);
-      if (keys.length > MAX_CACHE_ENTRIES) {
-        keys.sort((a, b) => (cache[a]?.ts || 0) - (cache[b]?.ts || 0));
-        const dropCount = keys.length - Math.floor(MAX_CACHE_ENTRIES * 0.75);
-        for (let i = 0; i < dropCount; i++) delete cache[keys[i]];
-      }
-      localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
-    } catch {}
-  }
-  function getCachedProbe(key) {
-    if (!key) return null;
-    const c = loadCache();
-    const item = c[key];
-    if (!item || typeof item !== 'object') return null;
-    const ttl = item.dovi ? TTL_DOVI_MS : TTL_NONE_MS;
-    if (Date.now() - (item.ts || 0) > ttl) return null;
-    return item;
-  }
-  function setCachedProbe(key, val) {
-    if (!key || !val || val.reason === 'fetch_failed') return;
-    const c = loadCache();
-    c[key] = Object.assign({}, val, { ts: Date.now() });
-    saveCache(c);
-  }
-
-  function getTrackCacheKey(track, fallbackCid) {
-    const rawUrl = track?.baseUrl || track?.base_url || '';
-    const m = rawUrl.match(/\/([0-9]+-[0-9]+-[0-9]+\.m4s)(?:\?|$)/i);
-    if (m) return 'm4s:' + m[1];
-    if (fallbackCid) return 'cid:' + fallbackCid + ':' + track.id + ':' + (track.codecid || '');
-    return null;
-  }
-
-  // 4. 解析 MP4 init segment 中的 sample entry 与 dvvC / dvcC 盒
-  function parseInitBoxes(u8, origCodec) {
-    const entries = new Set();
-    let bestDovi = null;
-    const entryFourCCs = ['hvc1', 'hev1', 'dvh1', 'dvhe', 'av01', 'avc1', 'avc3'];
-
-    for (let i = 4; i + 4 <= u8.length; i++) {
-      const c0 = u8[i], c1 = u8[i + 1], c2 = u8[i + 2], c3 = u8[i + 3];
-      if (c0 >= 0x61 && c0 <= 0x7a && c1 >= 0x30 && c1 <= 0x7a) {
-        const tag = String.fromCharCode(c0, c1, c2, c3);
-        if (entryFourCCs.includes(tag)) {
-          const sz = ((u8[i - 4] << 24) | (u8[i - 3] << 16) | (u8[i - 2] << 8) | u8[i - 1]) >>> 0;
-          if (sz >= 78 && sz <= 4096) entries.add(tag);
+  // 3. 按需轻量快进防卡死恢复看门狗（0 MutationObserver，平时播放 0 后台定时器）
+  (function installSeekWatchdog() {
+    const attached = new WeakSet();
+    const isBuffered = (v, t) => {
+      try {
+        for (let i = 0; i < v.buffered.length; i++) {
+          if (t >= v.buffered.start(i) - 0.5 && t <= v.buffered.end(i) - 0.25) return true;
         }
+      } catch {}
+      return false;
+    };
+    const attach = (v) => {
+      if (!v || attached.has(v)) return;
+      attached.add(v);
+      let seekTs = 0, seekedTs = 0, baseCt = -1, moveTs = 0, lastCt = -1, recTs = 0, recPos = -1, stage = 0, tid = 0, deadline = 0;
+      const stop = () => { if (tid) { clearInterval(tid); tid = 0; } };
+      const start = (ms) => { deadline = Math.max(deadline, performance.now() + ms); if (!tid) tid = setInterval(tick, 400); };
+      function tick() {
+        const now = performance.now();
+        if (!v.isConnected || now > deadline) return stop();
+        if (document.hidden || v.paused || v.ended || !v.duration || isNaN(v.duration)) return;
+        const ct = v.currentTime;
+        if (!v.seeking && seekedTs > 0 && baseCt >= 0 && Math.abs(ct - baseCt) >= 1.2) return stop();
+        if (!isBuffered(v, ct)) return;
+        const stuck = (v.seeking && seekTs > 0 && now - seekTs > 2000) ||
+          (!v.seeking && v.readyState >= 2 && seekedTs > 0 && now - moveTs > 1800 && Math.abs(ct - lastCt) <= 0.02);
+        if (!stuck) return;
+        if (Math.abs(ct - recPos) >= 1.0) { stage = 0; recPos = ct; }
+        if (stage >= 2) return stop();
+        if (now - recTs < 1800) return;
+        recTs = moveTs = now; seekTs = 0; stage++;
+        deadline = Math.max(deadline, now + 8000);
+        const nextT = Math.min(Math.max(0, ct + (stage === 1 ? 0.04 : 0.08)), Math.max(0, v.duration - 0.5));
+        try {
+          if (stage === 1) {
+            v.currentTime = nextT;
+          } else {
+            v.pause(); v.currentTime = nextT;
+            setTimeout(() => { if (v.isConnected && !v.ended) v.play().catch(() => {}); }, 35);
+          }
+          log(`快进卡死第 ${stage} 级恢复 @ t=${ct.toFixed(2)}s`);
+        } catch {}
       }
+      v.addEventListener('seeking', () => { seekTs = moveTs = performance.now(); lastCt = v.currentTime; start(15000); });
+      v.addEventListener('seeked', () => { seekTs = 0; seekedTs = moveTs = performance.now(); baseCt = lastCt = v.currentTime; start(12000); });
+      v.addEventListener('timeupdate', () => {
+        const ct = v.currentTime;
+        if (Math.abs(ct - lastCt) > 0.02) {
+          lastCt = ct; moveTs = performance.now();
+          if (Math.abs(ct - recPos) > 1.5) stage = 0;
+          if (tid && !v.seeking && seekedTs > 0 && baseCt >= 0 && Math.abs(ct - baseCt) >= 1.2) stop();
+        }
+      });
+      v.addEventListener('emptied', stop);
+    };
+    const onEv = (e) => { if (typeof HTMLVideoElement !== 'undefined' && e?.target instanceof HTMLVideoElement) attach(e.target); };
+    for (const ev of ['seeking', 'play', 'loadedmetadata']) document.addEventListener(ev, onEv, { capture: true, passive: true });
+  })();
 
-      const isDvvc = c0 === 0x64 && c1 === 0x76 && c2 === 0x76 && c3 === 0x43; // dvvC
-      const isDvcc = c0 === 0x64 && c1 === 0x76 && c2 === 0x63 && c3 === 0x43; // dvcC
-      if ((!isDvvc && !isDvcc) || i + 12 > u8.length) continue;
+  // 4. 精简版 Profile 8.4 MP4 dvvC/dvcC 二进制预检（纯内存 Map 并发复用 + 缓存，支持 60/120fps）
+  const origFetch = window.fetch.bind(window);
+  const probeCache = new Map();
 
+  function parseDoviCodec(u8, origCodec) {
+    for (let i = 4; i + 12 <= u8.length; i++) {
+      const fcc = ((u8[i] << 24) | (u8[i + 1] << 16) | (u8[i + 2] << 8) | u8[i + 3]) >>> 0;
+      if (fcc !== 0x64767643 && fcc !== 0x64766343) continue;
       const boxSize = ((u8[i - 4] << 24) | (u8[i - 3] << 16) | (u8[i - 2] << 8) | u8[i - 1]) >>> 0;
-      if (boxSize < 24 || boxSize > 64) continue;
-
-      const major = u8[i + 4];
-      const minor = u8[i + 5];
-      if (major > 2) continue;
-
-      const b2 = u8[i + 6];
-      const b3 = u8[i + 7];
-      const b4 = u8[i + 8];
-
+      if (boxSize < 24 || boxSize > 64 || u8[i + 4] > 2) continue;
+      const b2 = u8[i + 6], b3 = u8[i + 7];
       const profile = (b2 >> 1) & 0x7f;
       const level = ((b2 & 1) << 5) | ((b3 >> 3) & 0x1f);
       const rpu = (b3 >> 2) & 1;
-      const el = (b3 >> 1) & 1;
-      const bl = b3 & 1;
-      const compatId = (b4 >> 4) & 0x0f;
-
-      if (profile >= 4 && profile <= 10 && level >= 1 && level <= 20) {
-        bestDovi = {
-          boxType: isDvvc ? 'dvvC' : 'dvcC',
-          major, minor, profile, level, rpu, el, bl, compatId
-        };
+      if (rpu === 1 && (profile === 8 || profile === 5) && level >= 1 && level <= 20) {
+        const prefix = /^hev1\./i.test(origCodec || '') ? 'dvhe' : 'dvh1';
+        return `${prefix}.${String(profile).padStart(2, '0')}.${String(level).padStart(2, '0')}`;
       }
     }
-
-    const entryList = Array.from(entries);
-    if (bestDovi && bestDovi.rpu === 1 && (bestDovi.profile === 8 || bestDovi.profile === 5)) {
-      const isHev1 = /^hev1\./i.test(origCodec || '') || (!entries.has('hvc1') && entries.has('hev1'));
-      const prefix = isHev1 ? 'dvhe' : 'dvh1';
-      const pStr = String(bestDovi.profile).padStart(2, '0');
-      const lStr = String(bestDovi.level).padStart(2, '0');
-      return Object.assign({
-        dovi: true,
-        codec: `${prefix}.${pStr}.${lStr}`,
-        entries: entryList
-      }, bestDovi);
-    }
-    return {
-      dovi: false,
-      entries: entryList,
-      foundBox: bestDovi || null,
-      reason: bestDovi ? `rpu=${bestDovi.rpu},profile=${bestDovi.profile}` : 'no_dvvC_box'
-    };
-  }
-
-  function collectCandidateUrls(track) {
-    const raw = [];
-    if (track?.baseUrl) raw.push(track.baseUrl);
-    if (track?.base_url) raw.push(track.base_url);
-    if (Array.isArray(track?.backupUrl)) raw.push(...track.backupUrl);
-    if (Array.isArray(track?.backup_url)) raw.push(...track.backup_url);
-    const seen = new Set();
-    const out = [];
-    for (const u of raw) {
-      if (typeof u !== 'string' || !u) continue;
-      const httpsUrl = u.replace(/^http:\/\//i, 'https://');
-      if (!seen.has(httpsUrl)) {
-        seen.add(httpsUrl);
-        out.push(httpsUrl);
-      }
-    }
-    return out;
-  }
-
-  async function fetchRangeBytes(url, rangeStr) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT_MS);
-    try {
-      const resp = await origFetch(url, {
-        credentials: 'omit',
-        headers: { Range: 'bytes=' + rangeStr },
-        signal: ctrl.signal
-      });
-      if (!resp.ok && resp.status !== 206) return null;
-      const ab = await resp.arrayBuffer();
-      return ab.byteLength > 0 ? new Uint8Array(ab) : null;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  async function probeTrackDovi(track, fallbackCid) {
-    const cacheKey = getTrackCacheKey(track, fallbackCid);
-    const cached = getCachedProbe(cacheKey);
-    if (cached) return Object.assign({ fromCache: true }, cached);
-
-    const urls = collectCandidateUrls(track);
-    if (!urls.length) return { dovi: false, entries: [], reason: 'no_url' };
-
-    const initRange =
-      track?.segment_base?.initialization ||
-      track?.SegmentBase?.Initialization ||
-      '0-2047';
-    const rangeEnd = parseInt(String(initRange).split('-')[1] || '2047', 10) || 2047;
-
-    let lastRes = { dovi: false, entries: [], reason: 'fetch_failed' };
-    for (const url of urls.slice(0, 3)) {
-      const bytes = await fetchRangeBytes(url, initRange);
-      if (!bytes) continue;
-      let parsed = parseInitBoxes(bytes, track.codecs);
-      if (!parsed.dovi && rangeEnd < 8192) {
-        const wider = await fetchRangeBytes(url, '0-16383');
-        if (wider) parsed = parseInitBoxes(wider, track.codecs);
-      }
-      lastRes = parsed;
-      setCachedProbe(cacheKey, parsed);
-      return parsed;
-    }
-    return lastRes;
-  }
-
-  function extractPlayContainer(payload) {
-    if (!payload || typeof payload !== 'object') return null;
-    if (payload.data?.dash?.video) return payload.data;
-    if (payload.result?.video_info?.dash?.video) return payload.result.video_info;
-    if (payload.result?.dash?.video) return payload.result;
-    if (payload.dash?.video) return payload;
     return null;
   }
 
-  function extractCidFromPayloadOrUrl(payload, urlStr) {
-    const c = extractPlayContainer(payload);
-    if (c?.cid) return String(c.cid);
-    if (typeof urlStr === 'string') {
-      const m = urlStr.match(/[?&]cid=(\d+)/i);
-      if (m) return m[1];
-    }
-    return '';
+  async function fetchRange(url, range) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      const r = await origFetch(url, { credentials: 'omit', headers: { Range: 'bytes=' + range }, signal: ctrl.signal });
+      if (!r.ok && r.status !== 206) return null;
+      const ab = await r.arrayBuffer();
+      return ab.byteLength > 0 ? new Uint8Array(ab) : null;
+    } catch { return null; } finally { clearTimeout(t); }
   }
 
-  function applyCodecRewrite(container, track, newCodec) {
-    const oldCodec = track.codecs;
-    track.codecs = newCodec;
-    const formats = container.support_formats;
-    if (Array.isArray(formats)) {
-      for (const f of formats) {
+  function probeTrack(track, cid) {
+    const raw = track?.baseUrl || track?.base_url || '';
+    const m = raw.match(/\/([0-9]+(?:_dv[0-9]+)?-[0-9]+-[0-9]+\.m4s)(?:\?|$)/i);
+    const key = m ? `m4s:${m[1]}` : (cid ? `cid:${cid}:${track.id}:${track.codecid || ''}` : '');
+    if (key && probeCache.has(key)) return probeCache.get(key);
+
+    const job = (async () => {
+      const urls = [...new Set([track?.baseUrl, track?.base_url, ...(track?.backupUrl || []), ...(track?.backup_url || [])]
+        .filter(u => typeof u === 'string' && u).map(u => u.replace(/^http:\/\//i, 'https://')))].slice(0, 3);
+      if (!urls.length) return null;
+      const initRange = track?.segment_base?.initialization || track?.SegmentBase?.Initialization || '0-2047';
+      const rangeEnd = parseInt(String(initRange).split('-')[1] || '2047', 10) || 2047;
+      for (const u of urls) {
+        const bytes = await fetchRange(u, initRange);
+        if (!bytes) continue;
+        let codec = parseDoviCodec(bytes, track.codecs);
+        if (!codec && rangeEnd < 8192) {
+          const wider = await fetchRange(u, '0-16383');
+          if (wider) codec = parseDoviCodec(wider, track.codecs);
+        }
+        return codec;
+      }
+      throw new Error('probe_fetch_failed');
+    })().catch(() => { if (key) probeCache.delete(key); return null; });
+
+    if (key) probeCache.set(key, job);
+    return job;
+  }
+
+  const getContainer = p => p?.data?.dash?.video ? p.data : p?.result?.video_info?.dash?.video ? p.result.video_info : p?.result?.dash?.video ? p.result : p?.dash?.video ? p : null;
+
+  async function patchPayload(payload, urlStr) {
+    const c = getContainer(payload);
+    const tracks = c?.dash?.video?.filter(v => Number(v?.id) === 126 && /^(hvc1|hev1)\./i.test(String(v.codecs || '')));
+    if (!tracks?.length) return false;
+    const cid = String(c.cid || (typeof urlStr === 'string' && urlStr.match(/[?&]cid=(\d+)/i)?.[1]) || '');
+    let modified = false;
+    await Promise.all(tracks.map(async (track) => {
+      const oldCodec = track.codecs;
+      const newCodec = await probeTrack(track, cid);
+      if (!newCodec) return;
+      track.codecs = newCodec;
+      for (const f of (c.support_formats || [])) {
         if (f && Number(f.quality) === 126) {
-          if (Array.isArray(f.codecs)) {
-            if (!f.codecs.includes(newCodec)) {
-              f.codecs = [newCodec, ...f.codecs.filter(x => x !== oldCodec)];
-            }
-          } else {
-            f.codecs = [newCodec];
-          }
+          f.codecs = Array.isArray(f.codecs) ? (f.codecs.includes(newCodec) ? f.codecs : [newCodec, ...f.codecs.filter(x => x !== oldCodec)]) : [newCodec];
         }
       }
-    }
-  }
-
-  async function patchPlayPayloadAsync(payload, sourceLabel, urlStr) {
-    const container = extractPlayContainer(payload);
-    if (!container || !Array.isArray(container.dash?.video)) return false;
-
-    const dvTracks = container.dash.video.filter(v => Number(v?.id) === 126);
-    if (!dvTracks.length) return false;
-
-    const cid = extractCidFromPayloadOrUrl(payload, urlStr);
-    let modified = false;
-
-    for (const track of dvTracks) {
-      const origCodec = String(track.codecs || '');
-      if (/^(dvh1|dvhe)\./i.test(origCodec)) {
-        logInfo(`[${sourceLabel}] 126 轨服务端原生即为 ${origCodec}（已由 tr() 绕过保护，不降级）`);
-        continue;
-      }
-      if (!/^(hvc1|hev1)\./i.test(origCodec)) continue;
-
-      const probe = await probeTrackDovi(track, cid);
-      if (probe.dovi && probe.codec) {
-        applyCodecRewrite(container, track, probe.codec);
-        modified = true;
-        logInfo(
-          `[${sourceLabel}] 126 轨改写成功: ${origCodec} → ${probe.codec} ` +
-          `(${probe.boxType} P${probe.profile}.L${probe.level} rpu=${probe.rpu} compat=${probe.compatId} ` +
-          `entries=[${(probe.entries || []).join(',')}]${probe.fromCache ? ' cache' : ''})`
-        );
-      } else {
-        logWarn(
-          `[${sourceLabel}] 126 轨(${origCodec}) init 预检未发现有效杜比元数据，原样放行 HLG ` +
-          `(reason=${probe.reason}, entries=[${(probe.entries || []).join(',')}])`
-        );
-      }
-    }
+      modified = true;
+      log(`126 轨改写: ${oldCodec} → ${newCodec}`);
+    }));
     return modified;
   }
 
-  // 5. 拦截首屏 window.__playinfo__：命中缓存则同步改写；未命中则置空迫使首屏走异步 wbi/playurl 预检
-  let playinfoStored = undefined;
-  let playinfoBouncedForHref = '';
+  // 5. 拦截首屏 __playinfo__、XMLHttpRequest 与 fetch
+  let playinfoStored, bouncedHref = '';
   try {
     Object.defineProperty(window, '__playinfo__', {
       configurable: true,
-      get() {
-        return playinfoStored;
-      },
+      get: () => playinfoStored,
       set(val) {
         try {
-          const container = extractPlayContainer(val);
-          const dvTracks = container?.dash?.video?.filter(v => Number(v?.id) === 126) || [];
-          const needProbeTracks = dvTracks.filter(v => /^(hvc1|hev1)\./i.test(String(v.codecs || '')));
-
-          if (needProbeTracks.length > 0) {
-            const cid = extractCidFromPayloadOrUrl(val, location.href);
-            let allCached = true;
-            for (const track of needProbeTracks) {
-              const cached = getCachedProbe(getTrackCacheKey(track, cid));
-              if (!cached) {
-                allCached = false;
-                break;
-              }
-            }
-            if (allCached) {
-              for (const track of needProbeTracks) {
-                const origCodec = String(track.codecs || '');
-                const cached = getCachedProbe(getTrackCacheKey(track, cid));
-                if (cached?.dovi && cached.codec) {
-                  applyCodecRewrite(container, track, cached.codec);
-                  logInfo(`[__playinfo__ 缓存命中] 126 轨同步改写: ${origCodec} → ${cached.codec}`);
-                } else {
-                  logWarn(`[__playinfo__ 缓存命中] 126 轨(${origCodec}) 无有效 dvvC，原样放行 (${cached?.reason})`);
-                }
-              }
-              playinfoStored = val;
-              return;
-            }
-            if (playinfoBouncedForHref !== location.href) {
-              playinfoBouncedForHref = location.href;
-              logInfo('[__playinfo__] 检测到未预检的 126(hvc1) 首屏流，自动转交异步 wbi/playurl 预检...');
-              playinfoStored = undefined;
-              return;
-            }
-          } else if (dvTracks.length > 0) {
-            logInfo('[__playinfo__] 126 轨原生即为:', dvTracks.map(v => v.codecs).join(', '));
+          const c = getContainer(val);
+          const tracks = c?.dash?.video?.filter(v => Number(v?.id) === 126 && /^(hvc1|hev1)\./i.test(String(v.codecs || ''))) || [];
+          if (tracks.length && bouncedHref !== location.href) {
+            bouncedHref = location.href;
+            const cid = String(c.cid || '');
+            for (const t of tracks) probeTrack(t, cid);
+            playinfoStored = undefined;
+            return;
           }
-        } catch (err) {
-          logWarn('__playinfo__ 处理异常，原样放行:', String(err));
-        }
+        } catch {}
         playinfoStored = val;
       }
     });
-  } catch (err) {
-    logWarn('无法定义 __playinfo__ 拦截:', String(err));
-  }
+  } catch {}
 
-  // 6. 拦截 XMLHttpRequest（沿原型链向上查找 onreadystatechange / onload / onloadend）
-  const PLAYURL_RE = /\/(x\/player\/(wbi\/)?playurl|pgc\/player\/web(\/v2)?\/playurl|pugv\/player\/web\/playurl)/i;
+  const getDesc = (p, k) => { while (p) { const d = Object.getOwnPropertyDescriptor(p, k); if (d) return d; p = Object.getPrototypeOf(p); } return null; };
+  const xhrProto = XMLHttpRequest.prototype;
+  const { open: origOpen, send: origSend, addEventListener: origAddEL, removeEventListener: origRemEL } = xhrProto;
+  const dRsc = getDesc(xhrProto, 'onreadystatechange'), dLoad = getDesc(xhrProto, 'onload'), dEnd = getDesc(xhrProto, 'onloadend');
 
-  function getProtoDesc(proto, prop) {
-    let p = proto;
-    while (p) {
-      const d = Object.getOwnPropertyDescriptor(p, prop);
-      if (d) return d;
-      p = Object.getPrototypeOf(p);
-    }
-    return null;
-  }
-
-  const origOpen = XMLHttpRequest.prototype.open;
-  const origSend = XMLHttpRequest.prototype.send;
-  const origAddEL = XMLHttpRequest.prototype.addEventListener;
-  const origRemEL = XMLHttpRequest.prototype.removeEventListener;
-  const rscDesc = getProtoDesc(XMLHttpRequest.prototype, 'onreadystatechange');
-  const loadDesc = getProtoDesc(XMLHttpRequest.prototype, 'onload');
-  const loadendDesc = getProtoDesc(XMLHttpRequest.prototype, 'onloadend');
-
-  function installXhrProxy(xhr) {
-    if (xhr.__dv84_state) return;
-    const state = {
-      rsc: rscDesc?.get ? rscDesc.get.call(xhr) : null,
-      load: loadDesc?.get ? loadDesc.get.call(xhr) : null,
-      loadend: loadendDesc?.get ? loadendDesc.get.call(xhr) : null,
-      listeners: []
-    };
-    if (rscDesc?.set) rscDesc.set.call(xhr, null);
-    if (loadDesc?.set) loadDesc.set.call(xhr, null);
-    if (loadendDesc?.set) loadendDesc.set.call(xhr, null);
-    xhr.__dv84_state = state;
-
-    for (const [prop, key] of [['onreadystatechange', 'rsc'], ['onload', 'load'], ['onloadend', 'loadend']]) {
-      Object.defineProperty(xhr, prop, {
-        configurable: true,
-        get() { return state[key]; },
-        set(fn) { state[key] = typeof fn === 'function' ? fn : null; }
-      });
-    }
-  }
-
-  function invokeListeners(xhr, list, type, ev) {
+  const emitListeners = (xhr, list, type, ev) => {
     for (const item of list.slice()) {
       if (item.type !== type) continue;
-      try {
-        if (typeof item.fn === 'function') item.fn.call(xhr, ev);
-        else if (item.fn && typeof item.fn.handleEvent === 'function') item.fn.handleEvent(ev);
-      } catch (err) {
-        logWarn('XHR listener 异常:', type, String(err));
-      }
+      try { typeof item.fn === 'function' ? item.fn.call(xhr, ev) : item.fn?.handleEvent?.(ev); } catch {}
     }
-  }
+  };
 
-  XMLHttpRequest.prototype.addEventListener = function (type, fn, opts) {
-    if (this.__dv84_state && (type === 'readystatechange' || type === 'load' || type === 'loadend')) {
-      if (typeof fn === 'function' || (fn && typeof fn.handleEvent === 'function')) {
-        this.__dv84_state.listeners.push({ type, fn, opts });
-      }
+  xhrProto.addEventListener = function (type, fn, opts) {
+    if (this.__dv && (type === 'readystatechange' || type === 'load' || type === 'loadend')) {
+      if (typeof fn === 'function' || typeof fn?.handleEvent === 'function') this.__dv.listeners.push({ type, fn });
       return;
     }
     return origAddEL.call(this, type, fn, opts);
   };
-
-  XMLHttpRequest.prototype.removeEventListener = function (type, fn, opts) {
-    if (this.__dv84_state && (type === 'readystatechange' || type === 'load' || type === 'loadend')) {
-      this.__dv84_state.listeners = this.__dv84_state.listeners.filter(e => !(e.type === type && e.fn === fn));
+  xhrProto.removeEventListener = function (type, fn, opts) {
+    if (this.__dv && (type === 'readystatechange' || type === 'load' || type === 'loadend')) {
+      this.__dv.listeners = this.__dv.listeners.filter(e => !(e.type === type && e.fn === fn));
       return;
     }
     return origRemEL.call(this, type, fn, opts);
   };
-
-  XMLHttpRequest.prototype.open = function (method, url, asyncFlag) {
+  xhrProto.open = function (method, url, asyncFlag) {
+    try { delete this.responseText; delete this.response; } catch {}
     const u = String(url || '');
     if (asyncFlag !== false && PLAYURL_RE.test(u)) {
-      this.__dv84_url = u;
-      installXhrProxy(this);
-    }
+      this.__dvUrl = u;
+      if (!this.__dv) {
+        const st = { active: true, hooked: false, rsc: dRsc?.get?.call(this) || null, load: dLoad?.get?.call(this) || null, loadend: dEnd?.get?.call(this) || null, listeners: [] };
+        dRsc?.set?.call(this, null); dLoad?.set?.call(this, null); dEnd?.set?.call(this, null);
+        this.__dv = st;
+        for (const [p, k] of [['onreadystatechange', 'rsc'], ['onload', 'load'], ['onloadend', 'loadend']]) {
+          Object.defineProperty(this, p, { configurable: true, get: () => st[k], set: fn => { st[k] = typeof fn === 'function' ? fn : null; } });
+        }
+      } else { this.__dv.active = true; }
+    } else if (this.__dv) { this.__dv.active = false; }
     return origOpen.apply(this, arguments);
   };
-
-  XMLHttpRequest.prototype.send = function () {
-    const xhr = this;
-    const state = xhr.__dv84_state;
-    if (state) {
-      origAddEL.call(xhr, 'readystatechange', async function (ev) {
-        if (xhr.readyState !== 4) {
-          if (state.rsc) try { state.rsc.call(xhr, ev); } catch {}
-          invokeListeners(xhr, state.listeners, 'readystatechange', ev);
-          return;
+  xhrProto.send = function () {
+    const st = this.__dv;
+    if (st && !st.hooked) {
+      st.hooked = true;
+      origAddEL.call(this, 'readystatechange', async (ev) => {
+        if (this.readyState !== 4) {
+          try { st.rsc?.call(this, ev); } catch {}
+          return emitListeners(this, st.listeners, 'readystatechange', ev);
         }
-        try {
-          if (xhr.status === 200) {
-            const isJson = xhr.responseType === 'json';
-            const rawText = !isJson ? xhr.responseText : null;
-            const obj = isJson
-              ? xhr.response
-              : (typeof rawText === 'string' && rawText.startsWith('{') ? JSON.parse(rawText) : null);
-
-            if (obj && typeof obj === 'object') {
-              const changed = await patchPlayPayloadAsync(obj, 'XHR', xhr.__dv84_url || '');
-              if (changed) {
-                const patchedText = JSON.stringify(obj);
-                Object.defineProperty(xhr, 'responseText', { configurable: true, get: () => patchedText });
-                Object.defineProperty(xhr, 'response', { configurable: true, get: () => (isJson ? obj : patchedText) });
-              }
+        if (st.active && this.status === 200) {
+          try {
+            const isJson = this.responseType === 'json';
+            const obj = isJson ? this.response : (typeof this.responseText === 'string' && this.responseText[0] === '{' ? JSON.parse(this.responseText) : null);
+            if (obj && await patchPayload(obj, this.__dvUrl)) {
+              const txt = JSON.stringify(obj);
+              Object.defineProperty(this, 'responseText', { configurable: true, get: () => txt });
+              Object.defineProperty(this, 'response', { configurable: true, get: () => (isJson ? obj : txt) });
             }
-          }
-        } catch (err) {
-          logWarn('XHR playurl 处理异常，原样放行:', String(err));
+          } catch {}
         }
-
-        if (state.rsc) try { state.rsc.call(xhr, ev); } catch (err) { logWarn('rsc 异常:', String(err)); }
-        invokeListeners(xhr, state.listeners, 'readystatechange', ev);
-        if (xhr.status !== 0) {
-          const loadEv = new ProgressEvent('load');
-          if (state.load) try { state.load.call(xhr, loadEv); } catch (err) { logWarn('load 异常:', String(err)); }
-          invokeListeners(xhr, state.listeners, 'load', loadEv);
+        try { st.rsc?.call(this, ev); } catch {}
+        emitListeners(this, st.listeners, 'readystatechange', ev);
+        if (this.status !== 0) {
+          const le = new ProgressEvent('load');
+          try { st.load?.call(this, le); } catch {}
+          emitListeners(this, st.listeners, 'load', le);
         }
-        const endEv = new ProgressEvent('loadend');
-        if (state.loadend) try { state.loadend.call(xhr, endEv); } catch (err) { logWarn('loadend 异常:', String(err)); }
-        invokeListeners(xhr, state.listeners, 'loadend', endEv);
+        const ee = new ProgressEvent('loadend');
+        try { st.loadend?.call(this, ee); } catch {}
+        emitListeners(this, st.listeners, 'loadend', ee);
       });
     }
     return origSend.apply(this, arguments);
   };
 
-  // 7. 拦截 window.fetch
   window.fetch = async function (input, init) {
-    const urlStr = typeof input === 'string' ? input : (input && input.url) || '';
+    const urlStr = typeof input === 'string' ? input : input?.url || '';
     const resp = await origFetch(input, init);
     if (!PLAYURL_RE.test(urlStr) || !resp.ok) return resp;
-
     try {
-      const cloned = resp.clone();
-      const text = await cloned.text();
+      const text = await resp.clone().text();
       if (!text || text[0] !== '{') return resp;
       const obj = JSON.parse(text);
-      const changed = await patchPlayPayloadAsync(obj, 'fetch', urlStr);
-      if (!changed) return resp;
+      if (!await patchPayload(obj, urlStr)) return resp;
       const headers = new Headers(resp.headers);
       headers.delete('content-length');
-      return new Response(JSON.stringify(obj), {
-        status: resp.status,
-        statusText: resp.statusText,
-        headers
-      });
-    } catch (err) {
-      logWarn('fetch playurl 处理异常，原样放行:', String(err));
-      return resp;
-    }
+      return new Response(JSON.stringify(obj), { status: resp.status, statusText: resp.statusText, headers });
+    } catch { return resp; }
   };
 })();
