@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Bilibili 杜比视界 & 全景声极简增强 (v3.0.2)
+// @name         Bilibili 杜比视界与杜比全景声增强
 // @namespace    local.bili.dolby.lite
-// @version      3.0.2
-// @description  免 Safari UA 解锁杜比全景声；WebGL 防崩溃；按需轻量快进恢复；1KB 预检还原 Profile 8.4（含 120fps）
+// @version      3.1.2
+// @description  面向 Edge MediaFoundation：解锁杜比视界 Profile 5/8.4 与杜比全景声，修复切流失败、WebGL 纹理崩溃与快进卡死
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/festival/*
@@ -14,21 +14,43 @@
 (function () {
   'use strict';
 
-  const log = (...a) => console.info('[Bili-Dolby v3.0.2]', ...a);
+  const log = (...a) => console.info('[Bili-Dolby v3.1.2]', ...a);
   const PLAYURL_RE = /\/(x\/player\/(wbi\/)?playurl|pgc\/player\/web(\/v2)?\/playurl|ogv\/player\/.*playurl|pugv\/player\/web\/playurl)/i;
 
-  // 1. 免 Safari UA 解锁杜比全景声：仅当调用栈命中 isEC3DolbyATMOSTypeSupported / getEdgeInfo 时补 Edge/18.18362，其余页面与播放器保持原版 Edge UA
+  // 0. 清理已缓存的杜比视界不支持记录，防止命中旧缓存
+  try {
+    const raw = localStorage.getItem('bpcc_persisted');
+    if (raw && /"supported"\s*:\s*false/.test(raw) && /(?:dvh1|dvhe|:dv2)/i.test(raw)) {
+      const obj = JSON.parse(raw);
+      if (obj && obj.entries && typeof obj.entries === 'object') {
+        let dirty = false;
+        for (const k of Object.keys(obj.entries)) {
+          if (/(?:dvh1|dvhe|:dv2)/i.test(k) && obj.entries[k] && obj.entries[k].supported === false) {
+            delete obj.entries[k];
+            dirty = true;
+          }
+        }
+        if (dirty) localStorage.setItem('bpcc_persisted', JSON.stringify(obj));
+      }
+    }
+  } catch {}
+
+  // 1. 按调用栈定向伪装 UA：播放器能力检测返回 Safari，全景声检测注入 Edge/18，其余保持原生 UA
   try {
     const origUa = navigator.userAgent || '';
     if (/\bEdg\//.test(origUa) && !/\bEdge\//i.test(origUa)) {
       const patchedUa = origUa.replace(/\bEdg\//, 'Edge/18.18362 Edg/');
-      const UA_ALLOW_RE = /\b(?:isEC3DolbyATMOSTypeSupported|getEdgeInfo)\b/;
+      const safariUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15';
+      const BROWSER_INFO_RE = /\bgetCurrentBrowserInfo\b/;
+      const KEEP_EDGE_RE = /\b(?:isBrowserSupportHardwareDecodeAV1|isSupportEncoder)\b/;
+      const ATMOS_RE = /\b(?:isEC3DolbyATMOSTypeSupported|getEdgeInfo)\b/;
       const desc = {
         configurable: true,
         get: () => {
           try {
             const stack = new Error().stack || '';
-            if (UA_ALLOW_RE.test(stack)) return patchedUa;
+            if (BROWSER_INFO_RE.test(stack) && !KEEP_EDGE_RE.test(stack)) return safariUa;
+            if (ATMOS_RE.test(stack)) return patchedUa;
           } catch {}
           return origUa;
         }
@@ -38,11 +60,11 @@
       } catch {
         Object.defineProperty(navigator, 'userAgent', desc);
       }
-      log('已启用按需 Edge/18 定向识别以解锁杜比全景声（不影响视频页新版 UI）');
+      log('已启用定向 UA 识别');
     }
   } catch {}
 
-  // 2. WebGL <video> 纹理占位防崩溃 + 绕过 BufferController.tr() 对 Profile 8/9 的降级探测
+  // 2. 拦截 <video> 的 WebGL 纹理上传，以 1×1 占位像素规避 MediaFoundation 崩溃
   (function installWebGLGuard() {
     const dummy = new Uint8Array([0, 0, 0, 255]);
     const inited = new WeakSet();
@@ -71,17 +93,39 @@
     }
   })();
 
+  // 3. 拦截 Profile 8/9 降级探测，并在 HDR 环境下放行 Profile 5/8 编码声明
   const origIsTypeSupported = window.MediaSource?.isTypeSupported?.bind(window.MediaSource);
   if (origIsTypeSupported) {
+    const canHevc10 = origIsTypeSupported('video/mp4; codecs="hvc1.2.4.L153.B0"');
     window.MediaSource.isTypeSupported = function (type) {
-      if (typeof type === 'string' && /codecs="hev1\.2\.4\.L120\.90"/i.test(type) && !/width=/i.test(type)) {
-        return false;
+      if (typeof type === 'string') {
+        if (/codecs="hev1\.2\.4\.L120\.90"/i.test(type) && !/width=/i.test(type)) return false;
+        if (canHevc10 && /codecs="(?:dvh1|dvhe)\.0[58]\./i.test(type) &&
+            (window.matchMedia?.('(dynamic-range: high)').matches || window.matchMedia?.('(video-dynamic-range: high)').matches)) {
+          return true;
+        }
       }
       return origIsTypeSupported(type);
     };
   }
 
-  // 3. 按需轻量快进防卡死恢复看门狗（0 MutationObserver，平时播放 0 后台定时器）
+  // 4. 仅对 canDashSeamless 隐藏 changeType，切入或切出杜比视界时重建 MediaSource 避免报错
+  try {
+    if (typeof SourceBuffer !== 'undefined' && SourceBuffer.prototype && typeof SourceBuffer.prototype.changeType === 'function') {
+      const origChangeType = SourceBuffer.prototype.changeType;
+      Object.defineProperty(SourceBuffer.prototype, 'changeType', {
+        configurable: true,
+        get() {
+          try {
+            if (/\bcanDashSeamless\b/.test(new Error().stack || '')) return undefined;
+          } catch {}
+          return origChangeType;
+        }
+      });
+    }
+  } catch {}
+
+  // 5. 监听 seeking/seeked，快进卡死时按需微调进度恢复播放
   (function installSeekWatchdog() {
     const attached = new WeakSet();
     const isBuffered = (v, t) => {
@@ -140,7 +184,7 @@
     for (const ev of ['seeking', 'play', 'loadedmetadata']) document.addEventListener(ev, onEv, { capture: true, passive: true });
   })();
 
-  // 4. 精简版 Profile 8.4 MP4 dvvC/dvcC 二进制预检（纯内存 Map 并发复用 + 缓存，支持 60/120fps）
+  // 6. 拉取 126 轨初始化分片解析 dvvC/dvcC，将含 RPU 的 Profile 8/5 还原为 dvh1/dvhe
   const origFetch = window.fetch.bind(window);
   const probeCache = new Map();
 
@@ -226,7 +270,7 @@
     return modified;
   }
 
-  // 5. 拦截首屏 __playinfo__、XMLHttpRequest 与 fetch
+  // 7. 拦截 __playinfo__、XMLHttpRequest 与 fetch 中的 playurl 响应
   let playinfoStored, bouncedHref = '';
   try {
     Object.defineProperty(window, '__playinfo__', {
